@@ -10,6 +10,8 @@
 
 uint8_t NR10_REG,NR11_REG,NR12_REG,NR13_REG,NR14_REG,NR21_REG,NR22_REG,NR23_REG,NR24_REG,NR41_REG,NR42_REG,NR43_REG,NR44_REG,NR50_REG,NR51_REG,NR52_REG,DIV_REG;
 uint8_t VBK_REG;
+static void (*vbl)(void);
+static int writes, pf_max, pf_prev;
 static unsigned long frame, rng = 12345;
 static unsigned long limit;
 static jmp_buf done;
@@ -19,13 +21,16 @@ static uint8_t forced_keys;
 
 uint8_t rand(void) { rng = rng * 1103515245UL + 12345UL; return (uint8_t)(rng >> 16); }
 void initrand(uint16_t s) { rng = s; }
-void wait_vbl_done(void) { frame++; DIV_REG = (uint8_t)frame; if (frame > limit) longjmp(done, 1); }
+void wait_vbl_done(void) { if (writes - pf_prev > pf_max && frame > 60) pf_max = writes - pf_prev; pf_prev = writes; frame++; DIV_REG = (uint8_t)frame; if (vbl) vbl(); if (frame > limit) longjmp(done, 1); }
 void set_bkg_palette(uint8_t f, uint8_t n, const uint16_t *d) { (void)f; (void)n; (void)d; }
 void set_bkg_data(uint8_t f, uint8_t n, const uint8_t *d) { (void)f; (void)n; (void)d; }
-void set_bkg_tiles(uint8_t x, uint8_t y, uint8_t w, uint8_t h, const uint8_t *t) {
-    if (x != 0 || y != 0 || w != 20 || h != 18) { bad++; return; }
-    if (VBK_REG) { memcpy(screen_a, t, 360); for (int i = 0; i < 360; i++) if (t[i] > 7) bad++; }
-    else { memcpy(screen_t, t, 360); pushes++; for (int i = 0; i < 360; i++) if (t[i] >= 96) bad++; }
+void set_bkg_tiles(uint8_t x, uint8_t y, uint8_t w, uint8_t h, const uint8_t *t) { (void)x; (void)y; (void)w; (void)h; (void)t; bad++; }
+void add_VBL(void (*hh)(void)) { vbl = hh; }
+void set_bkg_tile_xy(uint8_t x, uint8_t y, uint8_t t) {
+    if (x >= 20 || y >= 18) { bad++; return; }
+    if (VBK_REG) { screen_a[y * 20 + x] = t; if (t > 7) bad++; }
+    else { screen_t[y * 20 + x] = t; if (t >= 96) bad++; pushes++; }
+    writes++;
 }
 uint8_t joypad(void) {
     static uint8_t cur; static int hold;
@@ -42,7 +47,7 @@ uint8_t joypad(void) {
 }
 void game_main(void);
 static void dump(const char *title) {
-    printf("--- %s (frame %lu, pushes %d, bad %d)\n", title, frame, pushes, bad);
+    printf("--- %s (frame %lu, pushes %d, bad %d, max writes/frame %d)\n", title, frame, pushes, bad, pf_max);
     for (int y = 0; y < 18; y++) {
         for (int x = 0; x < 20; x++) {
             uint8_t t = screen_t[y * 20 + x];
