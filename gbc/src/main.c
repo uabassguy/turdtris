@@ -30,7 +30,7 @@ static uint8_t board[ROWS][COLS];   /* 0 empty, else (type + 1) | 0x10 when the 
 static uint8_t state;
 static uint8_t instant_plop;        /* title screen: SELECT toggles */
 static uint8_t song_sel;            /* 0..3, 4 = off */
-static uint8_t cur_song;            /* song being played (0..4, 5 = none) */
+static volatile uint8_t cur_song;   /* song being played (0..4, 5 = none) */
 
 static uint8_t cur_type, cur_rot, cur_corn;   /* cur_corn: bit k = kernel on cell k */
 static int8_t cur_x, cur_y;
@@ -49,10 +49,12 @@ static uint8_t clear_rows[4], clear_n;
 static uint8_t dirty;
 
 /* music */
-static uint16_t seq_i;
-static uint8_t seq_wait;
+static volatile uint16_t seq_i;
+static volatile uint8_t seq_wait;
 /* fart */
-static uint8_t fart_t, fart_base;
+static volatile uint8_t fart_t;
+static uint8_t fart_base;
+#define FART_LEN 26
 
 /* ------------------------------------------------------------------ helpers */
 static uint8_t rnd7(void) {
@@ -115,11 +117,30 @@ static void clear_map(void) {
     for (i = 0; i < 20 * 18; i++) { map_t[i] = 0; map_a[i] = PAL_TEXT; }
 }
 
+/* Only cells that changed since last time are written: a full 360-tile rewrite takes several frames. */
+static uint8_t shown_t[20 * 18];
+static uint8_t shown_a[20 * 18];
+
 static void push(void) {
-    VBK_REG = 1;
-    set_bkg_tiles(0, 0, 20, 18, map_a);
-    VBK_REG = 0;
-    set_bkg_tiles(0, 0, 20, 18, map_t);
+    uint16_t i = 0;
+    uint8_t x, y;
+    for (y = 0; y < 18; y++) {
+        for (x = 0; x < 20; x++, i++) {
+            if (map_t[i] != shown_t[i] || map_a[i] != shown_a[i]) {
+                VBK_REG = 1;
+                set_bkg_tile_xy(x, y, map_a[i]);
+                VBK_REG = 0;
+                set_bkg_tile_xy(x, y, map_t[i]);
+                shown_t[i] = map_t[i];
+                shown_a[i] = map_a[i];
+            }
+        }
+    }
+}
+
+static void push_reset(void) {
+    uint16_t i;
+    for (i = 0; i < 20 * 18; i++) { shown_t[i] = 0xFF; shown_a[i] = 0xFF; }
 }
 
 static void draw_well(void) {
@@ -226,9 +247,11 @@ static void silence(void) {
 }
 
 static void set_song(uint8_t s) {
-    cur_song = s;
-    seq_i = 0;
-    seq_wait = 0;
+    CRITICAL {
+        cur_song = s;
+        seq_i = 0;
+        seq_wait = 0;
+    }
     silence();
 }
 
@@ -249,28 +272,39 @@ static void music_tick(void) {
     if (seq_i >= sg->len) seq_i = 0;
 }
 
+/* Fart: the noise channel in 7-bit mode is a low buzz instead of a hiss. It starts high and squeaky
+ * and slides down, with a little flutter. */
 static void fart(void) {
-    fart_base = (uint8_t)(2 + (rand() & 1));   /* high and squeaky */
-    fart_t = 14;
+    fart_base = (uint8_t)(1 + (rand() & 1));
     NR41_REG = 0x00;
-    NR42_REG = 0xC3;
-    NR43_REG = (uint8_t)((fart_base << 4) | 0x03);
+    NR42_REG = 0xF2;                                    /* full volume, fades in about half a second */
+    NR43_REG = (uint8_t)((fart_base << 4) | 0x08 | 0x03);
     NR44_REG = 0x80;
+    fart_t = FART_LEN;
 }
 
 static void flush_sound(void) {
+    fart_t = 0;
     NR41_REG = 0x00;
     NR42_REG = 0xF6;
-    NR43_REG = 0x45;
+    NR43_REG = 0x45;                                    /* wide noise: a rushing hiss */
     NR44_REG = 0x80;
-    fart_t = 0;
 }
 
 static void sfx_tick(void) {
+    uint8_t e, sh;
     if (fart_t) {
+        e = (uint8_t)(FART_LEN - fart_t);
         fart_t--;
-        NR43_REG = (uint8_t)(((fart_base + (14 - fart_t) / 5) << 4) | 0x03);
+        sh = (uint8_t)(fart_base + e / 9u + ((e & 4) ? 1 : 0));
+        NR43_REG = (uint8_t)((sh << 4) | 0x08 | 0x03);
     }
+}
+
+/* Music and sound effects run from the VBlank interrupt, so they keep time even when the game loop is busy. */
+static void vbl_isr(void) {
+    music_tick();
+    sfx_tick();
 }
 
 /* ------------------------------------------------------------------ game flow */
@@ -437,6 +471,7 @@ void main(void) {
     set_bkg_palette(0, 8, bkg_palettes);
     set_bkg_data(0, NUM_TILES, bkg_tiles);
     snd_init();
+    push_reset();
     SHOW_BKG;
     DISPLAY_ON;
 
@@ -446,15 +481,13 @@ void main(void) {
     prev_keys = 0;
     set_song(TITLE_SONG);
     draw_title();
+    add_VBL(vbl_isr);
 
     while (1) {
         wait_vbl_done();
         keys = joypad();
         pressed = (uint8_t)(keys & ~prev_keys);
         prev_keys = keys;
-
-        music_tick();
-        sfx_tick();
 
         switch (state) {
         case ST_TITLE:
