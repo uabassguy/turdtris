@@ -1,0 +1,38 @@
+name: gbc
+on:
+  push:
+    branches: [main, master]
+    paths: ["gbc/**", ".github/workflows/gbc.yml"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # needed to attach the ROM to a release
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Test the game logic on the host
+        run: sh gbc/test/host_build.sh
+
+      - name: Install GBDK-2020
+        run: |
+          curl -fsSL -o gbdk.tar.gz https://github.com/gbdk-2020/gbdk-2020/releases/latest/download/gbdk-linux64.tar.gz
+          tar -xzf gbdk.tar.gz
+          ls gbdk/bin | head
+
+      - name: Build the ROM
+        run: make -C gbc GBDK_HOME="$GITHUB_WORKSPACE/gbdk"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: turdtris-gbc
+          path: gbc/turdtris.gbc
+
+      - name: Attach to the GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: gbc/turdtris.gbc
